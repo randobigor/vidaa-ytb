@@ -269,7 +269,7 @@ function tryServeStaticFile(pathname, res) {
 
   for (const baseDir of candidateDirs) {
     const resolved = path.resolve(baseDir, '.' + cleanPath);
-    if (!resolved.startsWith(baseDir)) continue;
+    if (!resolved.startsWith(baseDir + path.sep)) continue;
     if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
       const ext = path.extname(resolved).toLowerCase();
       const mime = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
@@ -340,12 +340,11 @@ const CORS_BYPASS_HOST_SUFFIXES = [
   '.c.youtube.com',
   '.gstatic.com',
   '.ggpht.com',
-  '.googleusercontent.com',
   '.ytimg.com'
 ];
 
 export function isAllowedCorsBypassUrl(url) {
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+  if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443')) return false;
   const host = url.hostname.toLowerCase();
   return (
     CORS_BYPASS_HOSTS.has(host) || CORS_BYPASS_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
@@ -397,7 +396,9 @@ function resolveUpstreamUrl(reqUrl) {
   }
 
   // 4. Toutes les autres routes YouTube (/youtubei/*, /s/*, /api/*, etc.)
-  const targetUrl = new URL(pathname + parsed.search, YT_ORIGIN);
+  const targetUrl = new URL(YT_ORIGIN);
+  targetUrl.pathname = pathname;
+  targetUrl.search = parsed.search;
   if (pathname.startsWith('/s/')) {
     targetUrl.searchParams.delete('_cb');
   }
@@ -501,7 +502,7 @@ export default async function handleProxyRequest(req, res) {
     upstreamHeaders.set('x-origin', YT_ORIGIN);
   }
 
-  if (req.headers.cookie) {
+  if (req.headers.cookie && ['www.youtube.com', 'youtube.com'].includes(targetUrl.hostname)) {
     const translatedCookie = req.headers.cookie
       .replace(/__LocalSecure-/g, '__Secure-')
       .replace(/__LocalHost-/g, '__Host-');
@@ -535,20 +536,31 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const isCorsBypass = pathname.startsWith('/cors-bypass/');
-    const upstreamRes = await fetch(targetUrl.toString(), {
-      method: req.method,
-      headers: upstreamHeaders,
-      body,
-      redirect: isCorsBypass ? 'follow' : 'manual'
-    });
-
-    // Une redirection suivie ne doit pas sortir de la liste des hôtes autorisés
-    if (isCorsBypass && upstreamRes.url && !isAllowedCorsBypassUrl(new URL(upstreamRes.url))) {
+    let upstreamRes;
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop <= 5; hop++) {
+      upstreamRes = await fetch(currentUrl.toString(), {
+        method: req.method,
+        headers: upstreamHeaders,
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30000)
+      });
+      if (!isCorsBypass || ![301, 302, 303, 307, 308].includes(upstreamRes.status)) break;
+      const location = upstreamRes.headers.get('location');
+      if (!location) break;
       await upstreamRes.body?.cancel();
-      res.statusCode = 403;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('Redirect target not allowed');
-      return;
+      const nextUrl = new URL(location, currentUrl);
+      if (!isAllowedCorsBypassUrl(nextUrl) || hop === 5) {
+        res.statusCode = 403;
+        res.end('Redirect target not allowed');
+        return;
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        upstreamHeaders.delete('Authorization');
+        upstreamHeaders.delete('Cookie');
+      }
+      currentUrl = nextUrl;
     }
 
     // Gestion des redirections upstream
